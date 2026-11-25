@@ -12,6 +12,12 @@ provider "aws" {
   region = var.aws_region
 }
 
+variable "alert_email" {
+  type        = string
+  description = "Email for CloudWatch lab alerts"
+  default     = "yarema.vely4ko@gmail.com"
+}
+
 data "aws_caller_identity" "current" {}
 
 # --- VPC & Subnets ---
@@ -96,6 +102,14 @@ resource "aws_security_group" "alb_sg" {
     protocol    = "-1"
     cidr_blocks = ["0.0.0.0/0"]
   }
+}
+resource "aws_security_group_rule" "ecs_redis_ingress" {
+  type                     = "ingress"
+  from_port                = 6379
+  to_port                  = 6379
+  protocol                 = "tcp"
+  security_group_id        = aws_security_group.ecs_sg.id
+  source_security_group_id = aws_security_group.ecs_sg.id
 }
 
 resource "aws_security_group" "ecs_sg" {
@@ -189,6 +203,11 @@ resource "aws_iam_role_policy_attachment" "ecs_execution_policy" {
 # --- ECS Cluster & Task ---
 resource "aws_ecs_cluster" "main" {
   name = "cloud-lab1-cluster"
+
+  setting {
+    name  = "containerInsights"
+    value = "enabled"
+  }
 }
 
 resource "aws_ecs_task_definition" "app" {
@@ -211,6 +230,10 @@ resource "aws_ecs_task_definition" "app" {
       {
         name  = "DATABASE_URL"
         value = "postgresql://${aws_db_instance.postgres.username}:${var.db_password}@${aws_db_instance.postgres.endpoint}/${aws_db_instance.postgres.db_name}"
+      },
+      {
+        name  = "REDIS_URL"
+        value = "redis://redis.local:6379/0"
       }
     ]
   }])
@@ -274,6 +297,156 @@ resource "aws_ecs_service" "main" {
   }
 
   depends_on = [aws_lb_listener.http]
+
+  lifecycle {
+    ignore_changes = [desired_count]
+  }
+}
+
+# --- LAB 2: Auto Scaling (Task 1) ---
+resource "aws_appautoscaling_target" "ecs_target" {
+  max_capacity       = 4
+  min_capacity       = 1
+  resource_id        = "service/${aws_ecs_cluster.main.name}/${aws_ecs_service.main.name}"
+  scalable_dimension = "ecs:service:DesiredCount"
+  service_namespace  = "ecs"
+}
+
+resource "aws_appautoscaling_policy" "ecs_policy_cpu" {
+  name               = "cloud-lab2-cpu-autoscaling"
+  policy_type        = "TargetTrackingScaling"
+  resource_id        = aws_appautoscaling_target.ecs_target.resource_id
+  scalable_dimension = aws_appautoscaling_target.ecs_target.scalable_dimension
+  service_namespace  = aws_appautoscaling_target.ecs_target.service_namespace
+
+  target_tracking_scaling_policy_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ECSServiceAverageCPUUtilization"
+    }
+    target_value       = 60.0
+    scale_in_cooldown  = 300
+    scale_out_cooldown = 60
+  }
+}
+
+# --- LAB 2: CloudWatch Dashboard (Task 3) ---
+resource "aws_cloudwatch_dashboard" "main" {
+  dashboard_name = "cloud-lab2-dashboard"
+
+  dashboard_body = jsonencode({
+    widgets = [
+      {
+        type   = "metric"
+        x      = 0
+        y      = 0
+        width  = 12
+        height = 6
+        properties = {
+          metrics = [
+            ["ECS/ContainerInsights", "RunningTaskCount", "ClusterName", aws_ecs_cluster.main.name, "ServiceName", aws_ecs_service.main.name],
+            [".", "DesiredTaskCount", ".", ".", ".", "."]
+          ],
+          period = 60
+          stat   = "Average"
+          region = var.aws_region
+          title  = "ECS Instances (Running vs Desired)"
+        }
+      },
+      {
+        type   = "metric"
+        x      = 12
+        y      = 0
+        width  = 12
+        height = 6
+        properties = {
+          metrics = [
+            ["AWS/ECS", "CPUUtilization", "ClusterName", aws_ecs_cluster.main.name, "ServiceName", aws_ecs_service.main.name]
+          ],
+          period = 60
+          stat   = "Average"
+          region = var.aws_region
+          title  = "CPU Utilization (%)"
+        }
+      },
+      {
+        type   = "metric"
+        x      = 0
+        y      = 6
+        width  = 12
+        height = 6
+        properties = {
+          metrics = [
+            ["AWS/ApplicationELB", "RequestCount", "LoadBalancer", aws_lb.main.arn_suffix]
+          ],
+          period = 60
+          stat   = "Sum"
+          region = var.aws_region
+          title  = "Request Count per Minute"
+        }
+      },
+      {
+        type   = "metric"
+        x      = 12
+        y      = 6
+        width  = 12
+        height = 6
+        properties = {
+          metrics = [
+            ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", aws_lb.main.arn_suffix, { "stat" : "p95" }]
+          ],
+          period = 60
+          region = var.aws_region
+          title  = "Latency p95 (Seconds)"
+        }
+      },
+      {
+        type   = "metric"
+        x      = 0
+        y      = 12
+        width  = 12
+        height = 6
+        properties = {
+          metrics = [
+            ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", aws_lb.main.arn_suffix]
+          ],
+          period = 60
+          stat   = "Sum"
+          region = var.aws_region
+          title  = "5xx Error Count"
+        }
+      }
+    ]
+  })
+}
+
+# --- LAB 2: CloudWatch Alarms & SNS (Task 4) ---
+resource "aws_sns_topic" "alerts" {
+  name = "cloud-lab2-alerts-topic"
+}
+
+resource "aws_sns_topic_subscription" "email_sub" {
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+resource "aws_cloudwatch_metric_alarm" "cpu_high" {
+  alarm_name          = "cloud-lab2-high-cpu-alarm"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/ECS"
+  period              = 60
+  statistic           = "Average"
+  threshold           = 70
+  alarm_description   = "Alarm when CPU exceeds 70% for 2 minutes"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+
+  dimensions = {
+    ClusterName = aws_ecs_cluster.main.name
+    ServiceName = aws_ecs_service.main.name
+  }
 }
 
 # --- OIDC & GitHub Actions IAM Role ---
@@ -319,4 +492,63 @@ resource "aws_iam_role_policy_attachment" "github_ecs_attach" {
 
 output "github_actions_role_arn" {
   value = aws_iam_role.github_actions_role.arn
+}
+
+# --- LAB 2: Separate Redis Service (Task 5) ---
+resource "aws_service_discovery_private_dns_namespace" "local" {
+  name        = "local"
+  description = "Private DNS namespace for ECS services"
+  vpc         = aws_vpc.main.id
+}
+
+resource "aws_service_discovery_service" "redis" {
+  name = "redis"
+
+  dns_config {
+    namespace_id = aws_service_discovery_private_dns_namespace.local.id
+
+    dns_records {
+      ttl  = 10
+      type = "A"
+    }
+
+    routing_policy = "MULTIVALUE"
+  }
+}
+
+resource "aws_ecs_task_definition" "redis" {
+  family                   = "cloud-lab2-redis-task"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "256"
+  memory                   = "512"
+  execution_role_arn       = aws_iam_role.ecs_execution_role.arn
+
+  container_definitions = jsonencode([{
+    name      = "redis"
+    image     = "redis:7-alpine"
+    essential = true
+    portMappings = [{
+      containerPort = 6379
+      hostPort      = 6379
+    }]
+  }])
+}
+
+resource "aws_ecs_service" "redis" {
+  name            = "cloud-lab2-redis-service"
+  cluster         = aws_ecs_cluster.main.id
+  task_definition = aws_ecs_task_definition.redis.arn
+  desired_count   = 1
+  launch_type     = "FARGATE"
+
+  network_configuration {
+    subnets          = [aws_subnet.public_1.id, aws_subnet.public_2.id]
+    security_groups  = [aws_security_group.ecs_sg.id]
+    assign_public_ip = true
+  }
+
+  service_registries {
+    registry_arn = aws_service_discovery_service.redis.arn
+  }
 }
