@@ -1,0 +1,2 @@
+# boto3 is provided by the Lambda Python runtime
+pg8000==1.31.8
